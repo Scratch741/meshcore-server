@@ -7,6 +7,7 @@ handle() dostává každou událost z companionu.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hashlib
 from datetime import datetime, timezone
 import logging
@@ -113,6 +114,8 @@ class Ingest:
         self._contacts_lastmod = 0
         # Public key companionu, který prošel kontrolou; jen jeho data se ukládají.
         self._approved_key: Optional[str] = None
+        # Zachycené pakety soukromých zpráv (RX log) pro dohledání trasy: (čas, odesílatel 1 B, skoků, trasa, SNR)
+        self._dm_logs: deque = deque(maxlen=64)
 
     def attach(self, manager: "CompanionManager") -> None:
         self.manager = manager
@@ -256,6 +259,8 @@ class Ingest:
             await self._channel_message(p)
         elif t == EventType.BATTERY:
             await self._battery(p)
+        elif t == EventType.RX_LOG_DATA:
+            self._remember_dm_log(p)
         elif t == EventType.CONTACT_MSG_RECV:
             if p.get("txt_type") == 1:
                 return  # odpověď na CLI příkaz – nepatří do zpráv, vrací ji API /cli
@@ -315,6 +320,41 @@ class Ingest:
         else:
             await self._publish_message(msg_id)
 
+    # Companion u soukromé zprávy hlásí jen počet skoků. Trasa je v nešifrované hlavičce paketu, který
+    # companion zachytil těsně předtím (RX log): typ TXT_MSG, cíl = první bajt našeho klíče, zdroj = první bajt
+    # klíče odesílatele. Páruje se podle odesílatele a počtu skoků, při shodě rozhodne SNR, jinak nejstarší kopie
+    # (companion doručí první, kterou slyšel).
+    DM_LOG_WINDOW = 30.0  # s
+
+    def _remember_dm_log(self, log: dict) -> None:
+        if log.get("payload_type") != 2 or log.get("route_type") not in (0, 1):
+            return  # jen soukromá zpráva šířená floodem, přímá trasa se cestou odmazává
+        payload = log.get("pkt_payload")
+        hops = log.get("path_len") or 0
+        mc = self.manager.mc if self.manager else None
+        me = ((mc.self_info or {}).get("public_key") or "")[:2].lower() if mc is not None else ""
+        if not isinstance(payload, (bytes, bytearray)) or len(payload) < 2 or hops <= 0 or not me:
+            return
+        if payload[:1].hex() != me:
+            return  # zpráva pro někoho jiného
+        path = log.get("path") or ""
+        if isinstance(path, (bytes, bytearray)):
+            path = path.hex()
+        if not path:
+            return
+        self._dm_logs.append((time.monotonic(), payload[1:2].hex(), hops, path, log.get("snr")))
+
+    def _dm_path(self, prefix: str, hops: Any, snr: Any) -> Optional[str]:
+        if not prefix or not isinstance(hops, int) or not 0 < hops < 64:
+            return None
+        now = time.monotonic()
+        hits = [x for x in self._dm_logs if now - x[0] <= self.DM_LOG_WINDOW and x[1] == prefix[:2] and x[2] == hops]
+        if not hits:
+            return None
+        best = next((x for x in hits if snr is not None and x[4] is not None and abs(float(x[4]) - float(snr)) < 0.3), hits[0])
+        self._dm_logs.remove(best)
+        return best[3]
+
     async def _direct_message(self, p: dict) -> None:
         prefix = (p.get("pubkey_prefix") or "").lower()
         text = p.get("text", "")
@@ -343,7 +383,7 @@ class Ingest:
             "sender_ts": sender_ts,
             "received_at": now,
             "path_len": p.get("path_len"),
-            "path": _path_str(p.get("path")),
+            "path": _path_str(p.get("path")) or self._dm_path(prefix, p.get("path_len"), p.get("SNR")),
             "snr": p.get("SNR"),
             "rssi": p.get("RSSI"),
             "status": "received",

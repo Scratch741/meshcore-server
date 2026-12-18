@@ -1,8 +1,8 @@
 """Sledování uzlů: pravidelné dotazy na stav a telemetrii vybraných uzlů.
 
 Repeater a room server: přihlášení (uložené heslo, jinak host) a dotaz na stav – baterie,
-uptime, šum, airtime, počty paketů. Klient a senzor: telemetrie (Cayenne LPP), pokud ji uzel
-povolí. Každý dotaz je paket v síti, proto se uzly berou postupně a v pevném intervalu;
+uptime, šum, airtime, počty paketů, a navíc telemetrie (např. teplota), pokud ji pošle.
+Klient a senzor: telemetrie (Cayenne LPP), pokud ji uzel povolí. Každý dotaz je paket v síti, proto se uzly berou postupně a v pevném intervalu;
 po neúspěchu se interval prodlužuje (až na tracking.max_backoff_minutes).
 
 Hodnoty se ukládají do node_samples pro grafy (tracking.history_days) a klientům chodí
@@ -130,6 +130,8 @@ class NodeTracker:
             if contact.get("type") in LOGIN_TYPES:
                 await self._ensure_login(key)
                 status = (await self.actions.fetch_status(key)).get("status")
+                await self.actions.settle(key)
+                telemetry = await self._optional_telemetry(key, name)
             else:
                 telemetry = (await self.actions.fetch_telemetry(key)).get("telemetry")
         except CompanionUnavailable:
@@ -163,6 +165,15 @@ class NodeTracker:
         logger.info("Sledování %s: ok", name)
         await self._publish(key)
 
+    async def _optional_telemetry(self, key: str, name: str) -> Any:
+        """Telemetrie repeateru (např. teplota) navíc ke stavu. Když nepřijde, stav se uloží i bez ní."""
+        for _ in range(2):  # trasa je stavem právě ověřená, stačí zopakovat po ní
+            try:
+                return (await self.actions.fetch_telemetry(key)).get("telemetry")
+            except Exception as exc:  # noqa: BLE001
+                logger.info("Sledování %s: telemetrie nedostupná (%s)", name, exc)
+        return None
+
     async def _next(self, key: str, before: dict, when) -> dict:
         """Termín dalšího dotazu – pokud mezitím někdo požádal o dotaz hned (/poll), nepřepsat ho."""
         current = await self.repo.get_tracked(key)
@@ -176,6 +187,7 @@ class NodeTracker:
         if login.get("logged_in"):
             return
         await self.actions.login_quiet(key, login.get("password") or "")
+        await self.actions.settle(key)
 
     async def _publish(self, key: str) -> None:
         row = await self.repo.get_tracked(key)

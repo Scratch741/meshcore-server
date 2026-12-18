@@ -131,6 +131,15 @@ class TrackingConfig(_Strict):
     history_days: int = Field(30, ge=1)             # jak dlouho držet hodnoty pro grafy
 
 
+class AnalyzerConfig(_Strict):
+    """Doplnění uzlů z veřejného analyzeru (CoreScope), aby měly jméno a polohu i bez vlastního advertu."""
+
+    enabled: bool = True
+    url: str = "https://analyzer.meshcore.cz"
+    interval_hours: int = Field(6, ge=1)     # jak často stahovat seznam uzlů
+    max_age_days: int = Field(30, ge=0)     # uzly, které analyzer neslyšel déle, vynechat (0 = všechny)
+
+
 class LoggingConfig(_Strict):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
     log_events: bool = True        # vypisovat události z companionu
@@ -142,6 +151,7 @@ class Config(_Strict):
     server: ServerConfig = ServerConfig()
     database: DatabaseConfig = DatabaseConfig()
     tracking: TrackingConfig = TrackingConfig()
+    analyzer: AnalyzerConfig = AnalyzerConfig()
     logging: LoggingConfig = LoggingConfig()
 
     @model_validator(mode="before")

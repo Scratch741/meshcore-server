@@ -71,6 +71,7 @@ contacts = Table(
     Column("region", String(64)),   # flood scope pro zprávy kontaktu (#plzen, * = bez regionu); NULL = výchozí
     Column("first_seen_at", UTCDateTime, nullable=False),
     Column("updated_at", UTCDateTime, nullable=False),
+    Column("source", String(16)),   # odkud kontakt známe, když ne z vlastního advertu: analyzer
     Index("ix_contacts_name", "name"),
     **MYSQL_OPTS,
 )

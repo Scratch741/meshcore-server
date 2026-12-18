@@ -98,6 +98,7 @@ class Repository:
             # first_seen_at a favorite se nastaví jen u nového kontaktu (viz níže)
             "first_seen_at": now,
             "favorite": False,
+            "source": None,  # vlastní advert nebo companion má přednost před analyzerem
         }
 
     async def upsert_contacts(self, contacts: Iterable[dict], on_device: bool = True) -> int:
@@ -193,10 +194,15 @@ class Repository:
         before: Optional[int] = None,
         after: Optional[int] = None,
         limit: int = 50,
+        q: Optional[str] = None,
     ) -> list[dict]:
-        """Zprávy od nejnovější. before/after = id zprávy (kurzor)."""
+        """Zprávy od nejnovější. before/after = id zprávy (kurzor), q = hledaný text."""
         m = s.messages
         stmt = select(m)
+        if q:
+            # Místní úprava: hledání ve zprávách pro MeshDesk. ilike = lower() LIKE lower(); SQLite lower() mění jen ASCII, u háčků velikost písmen rozhoduje.
+            like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            stmt = stmt.where(m.c.text.ilike(like, escape="\\") | m.c.sender_name.ilike(like, escape="\\"))
         if kind:
             stmt = stmt.where(m.c.kind == kind)
         if contact_prefix:
@@ -611,6 +617,38 @@ class Repository:
                 added += 1
         return added, updated
 
+
+    async def import_analyzer_nodes(self, nodes: list[dict]) -> tuple[int, int, int]:
+        """Uzly z analyzeru: nové vloží (mimo companion, source = analyzer), u dříve doplněných obnoví jméno,
+        typ a polohu a ty, které analyzer už nevrací, odebere. Kontakty z vlastního advertu nechá být.
+        Vrátí (nové, změněné, odebrané)."""
+        now = utcnow()
+        c = s.contacts
+        added = updated = removed = 0
+        fresh = {n["public_key"]: n for n in nodes}
+        async with self.engine.begin() as conn:
+            rows = (await conn.execute(select(c.c.public_key, c.c.source, c.c.name, c.c.type, c.c.lat, c.c.lon))).all()
+            known = {r[0]: r for r in rows}
+            for key, n in fresh.items():
+                r = known.get(key)
+                if r is None:
+                    await conn.execute(c.insert().values(
+                        public_key=key, name=n["name"], type=n["type"], flags=0, out_path=None, out_path_len=-1,
+                        lat=n["lat"], lon=n["lon"], favorite=False, on_device=False, source="analyzer",
+                        first_seen_at=now, updated_at=now,
+                    ))
+                    added += 1
+                elif r[1] == "analyzer" and (r[2], r[3], r[4], r[5]) != (n["name"], n["type"], n["lat"], n["lon"]):
+                    await conn.execute(update(c).where(c.c.public_key == key).values(
+                        name=n["name"], type=n["type"], lat=n["lat"], lon=n["lon"], updated_at=now))
+                    updated += 1
+            gone = [k for k, r in known.items() if r[1] == "analyzer" and k not in fresh]
+            if gone:
+                res = await conn.execute(delete(c).where(c.c.public_key.in_(gone), c.c.source == "analyzer",
+                                                         c.c.on_device.is_(False), c.c.favorite.is_(False),
+                                                         c.c.public_key.not_in(select(s.tracked_nodes.c.contact_key))))
+                removed = res.rowcount or 0
+        return added, updated, removed
 
     # --------------------------------------------- přihlášení k uzlům (room/repeater)
 

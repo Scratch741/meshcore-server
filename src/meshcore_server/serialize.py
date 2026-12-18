@@ -107,6 +107,7 @@ def contact(row: dict) -> dict:
         "region": row.get("region"),
         "first_seen_at": row.get("first_seen_at"),
         "updated_at": row.get("updated_at"),
+        "source": row.get("source"),
     })
 
 

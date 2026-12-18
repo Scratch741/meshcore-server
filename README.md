@@ -1,5 +1,14 @@
 # meshcore-server
 
+> **Fork pro [MeshDesk](https://github.com/Scratch741/MeshDesk).** Vychází z [pmalecek/meshcore-server](https://github.com/pmalecek/meshcore-server) (MIT, Petr Maleček) a přidává:
+>
+> - **jména uzlů z analyzeru:** server si jednou za 6 hodin stáhne z veřejného analyzeru (CoreScope, `/api/nodes`) seznam uzlů a ty, které ještě neslyšel, uloží mezi kontakty mimo companion (`source = "analyzer"`). Trasy a mapa tak mají jména a polohu i bez čekání na advert, vlastní advert údaje vždy přepíše. Nastavení v sekci `analyzer` (`enabled`, `url`, `interval_hours`, `max_age_days`);
+> - **trasu soukromých zpráv** dohledanou z RX logu (companion u DM posílá jen počet skoků);
+> - **hledání ve zprávách:** `GET /messages?q=`;
+> - `GET /device/stats` (šum, statistiky rádia), `POST /trace` (trace po úsecích), přepínače `manual_add_contacts` a `overwrite_oldest` a drobné opravy sledování uzlů.
+>
+> Schéma databáze má navíc migraci `0008` (sloupec `contacts.source`).
+
 Samostatný server pro [MeshCore](https://github.com/meshcore-dev/MeshCore) companion. Drží jediné spojení s rádiem (TCP/WiFi, USB serial nebo BLE), ukládá přijatá data do databáze a nabízí API pro klienty, např. [meshcore-klient](https://github.com/pmalecek/meshcore-klient). Nepotřebuje Home Assistant.
 
 ## Co umí

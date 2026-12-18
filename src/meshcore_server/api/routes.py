@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -108,6 +108,7 @@ async def list_messages(
     before: Optional[int] = Query(None, description="jen zprávy s id menším než toto (starší)"),
     after: Optional[int] = Query(None, description="jen zprávy s id větším než toto (novější)"),
     limit: int = Query(50, ge=1, le=MAX_LIMIT),
+    q: Optional[str] = Query(None, min_length=2, max_length=100, description="hledat v textu nebo jménu odesílatele (bez ohledu na velikost písmen)"),
     ctx: ServerContext = Depends(get_ctx),
     _: Principal = Depends(require("read")),
 ):
@@ -125,7 +126,7 @@ async def list_messages(
 
     rows = await ctx.repo.list_messages(
         kind=kind, contact_prefix=contact_prefix, channel_idx=channel_idx,
-        before=before, after=after, limit=limit,
+        before=before, after=after, limit=limit, q=q,
     )
     items = [await serialize.message_with_hops(r, ctx.hops) for r in rows]
     return {
@@ -354,8 +355,12 @@ async def reset_contact_path(
 async def get_contact_settings(ctx: ServerContext = Depends(get_ctx), _: Principal = Depends(require("read"))):
     device = await ctx.repo.get_device() or {}
     config = await ctx.repo.get_device_config()
+    overwrite = config.get("overwrite_oldest")
+    if overwrite is None:
+        overwrite = await ctx.actions.read_overwrite_oldest()
     return {
         "manual_add_contacts": bool(config.get("manual_add_contacts")),
+        "overwrite_oldest": None if overwrite is None else bool(overwrite),
         "auto_add_contacts_on_send": ctx.cfg.companion.auto_add_contacts_on_send,
         "max_contacts": device.get("max_contacts"),
         "on_device": await ctx.repo.count_on_device(),
@@ -363,8 +368,11 @@ async def get_contact_settings(ctx: ServerContext = Depends(get_ctx), _: Princip
 
 
 class ContactSettingsRequest(BaseModel):
-    manual_add_contacts: bool = Field(
-        description="true = companion nové kontakty z advertů sám nepřidává (server je přesto uloží do DB)"
+    manual_add_contacts: Optional[bool] = Field(
+        None, description="true = companion nové kontakty z advertů sám nepřidává (server je přesto uloží do DB)"
+    )
+    overwrite_oldest: Optional[bool] = Field(
+        None, description="true = při plné paměti companion nahradí nejstarší neoblíbený kontakt novým"
     )
 
 
@@ -373,7 +381,10 @@ async def update_contact_settings(
     body: ContactSettingsRequest,
     ctx: ServerContext = Depends(get_ctx), principal: Principal = Depends(require("admin")),
 ):
-    await _action(ctx.actions.set_manual_add(body.manual_add_contacts, principal.token_id))
+    if body.manual_add_contacts is not None:
+        await _action(ctx.actions.set_manual_add(body.manual_add_contacts, principal.token_id))
+    if body.overwrite_oldest is not None:
+        await _action(ctx.actions.set_overwrite_oldest(body.overwrite_oldest, principal.token_id))
     return await get_contact_settings(ctx, principal)
 
 
@@ -423,6 +434,12 @@ LORA_BANDWIDTHS = (7.8, 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125.0, 250.0, 500.0
 
 class AdvertRequest(BaseModel):
     flood: bool = Field(False, description="true = flood přes repeatery, false = jen sousedům (zero-hop)")
+
+
+@router.get("/device/stats")
+async def get_device_stats(ctx: ServerContext = Depends(get_ctx), _: Principal = Depends(require("read"))):
+    """Živá statistika companionu: šum, RSSI/SNR posledního paketu, baterie, čas vysílání a počty paketů."""
+    return await _action(ctx.actions.device_stats())
 
 
 @router.post("/device/advert")
@@ -771,6 +788,21 @@ async def trace(key: str, ctx: ServerContext = Depends(get_ctx), principal: Prin
     """Trace k uzlu a zpět: SNR na každém skoku a doba odezvy. Bez známé cesty ji nejdřív zjistí."""
     row = await _contact_or_404(ctx, key)
     return await _action(ctx.actions.trace(row["public_key"], principal.token_id))
+
+
+class TracePathRequest(BaseModel):
+    path: list[Annotated[str, Field(pattern=r"^[0-9a-fA-F]{4,64}$")]] = Field(
+        min_length=1, max_length=8, description="repeatery po cestě tam – klíče nebo jejich začátky (hex)")
+    hash_bytes: Literal[1, 2] = Field(2, description="velikost otisku v paketu; 1 = i pro starší firmware, ale nejednoznačné")
+
+
+@router.post("/trace")
+async def trace_path(body: TracePathRequest, ctx: ServerContext = Depends(get_ctx),
+                     principal: Principal = Depends(require("write"))):
+    """Trace po zadané trase a po stejné zpět (ping): received, SNR na každém skoku a doba odezvy."""
+    if any(len(p) % 2 for p in body.path):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "klíč musí mít sudý počet znaků")
+    return await _action(ctx.actions.trace_path(body.path, body.hash_bytes, principal.token_id))
 
 
 class ContactImportRequest(BaseModel):

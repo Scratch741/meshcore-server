@@ -38,6 +38,10 @@ REMOTE_MIN_TIMEOUT = 8.0    # s, odpověď vzdáleného uzlu
 REMOTE_MAX_TIMEOUT = 90.0   # s
 PATH_MAX_TIMEOUT = 30.0     # s, odpověď na zjištění cesty (flood tam i zpět)
 TRACE_MAX_TIMEOUT = 45.0    # s, návrat trace paketu
+PING_MIN_TIMEOUT = 5.0      # s, návrat trace po zadané trase (opakovaný ping nemá čekat zbytečně dlouho)
+PING_MAX_TIMEOUT = 30.0     # s
+RELAYED_MIN_TIMEOUT = 20.0  # s, odpověď přes repeatery (odhad companionu bývá těsný)
+RELAYED_SETTLE = 2.0        # s klidu po odpovědi přes repeatery, než jim pošleme další paket
 
 
 class ActionError(Exception):
@@ -226,6 +230,60 @@ class DeviceActions:
             await self.repo.save_device_config({"manual_add_contacts": manual})
 
         await self._run("set_manual_add", {"manual_add_contacts": manual}, token_id, go())
+
+    async def device_stats(self) -> dict:
+        """Živá statistika companionu (baterie, šum, RSSI/SNR, vysílání a pakety) pod stejnými názvy jako u sledovaných uzlů."""
+        async def do(mc):
+            out: dict = {}
+            core = await mc.commands.get_stats_core(); _check(core, "statistika")
+            radio = await mc.commands.get_stats_radio(); _check(radio, "statistika")
+            pk = await mc.commands.get_stats_packets(); _check(pk, "statistika")
+            c, r, p = core.payload or {}, radio.payload or {}, pk.payload or {}
+            for k, v in (("bat", c.get("battery_mv")), ("uptime", c.get("uptime_secs")), ("errors", c.get("errors")), ("tx_queue_len", c.get("queue_len")),
+                         ("noise_floor", r.get("noise_floor")), ("last_rssi", r.get("last_rssi")), ("last_snr", r.get("last_snr")),
+                         ("airtime", r.get("tx_air_secs")), ("rx_airtime", r.get("rx_air_secs")), ("nb_recv", p.get("recv")), ("nb_sent", p.get("sent")),
+                         ("sent_flood", p.get("flood_tx")), ("sent_direct", p.get("direct_tx")), ("recv_flood", p.get("flood_rx")), ("recv_direct", p.get("direct_rx"))):
+                if v is not None:
+                    out[k] = v
+            return out
+
+        return await self.manager.call(do)
+
+    async def read_overwrite_oldest(self) -> Optional[bool]:
+        """Zjistí z companionu, jestli při plné paměti přepisuje nejstarší neoblíbený kontakt (bit 0 autoadd_config).
+
+        Výsledek si pamatuje v device_config; když companion není připojený, vrátí None.
+        """
+        async def do(mc):
+            res = await mc.commands.get_autoadd_config()
+            _check(res, "čtení automatického přidávání")
+            return bool((res.payload or {}).get("config", 0) & 1)
+
+        try:
+            on = await self.manager.call(do)
+        except (ActionError, CompanionUnavailable):
+            return None
+        await self.repo.save_device_config({"overwrite_oldest": on})
+        return on
+
+    async def set_overwrite_oldest(self, on: bool, token_id: Optional[int] = None) -> None:
+        """Zapne nebo vypne přepisování nejstaršího neoblíbeného kontaktu při plné paměti companionu.
+
+        Ostatní příznaky automatického přidávání i limit skoků zůstanou, jak byly.
+        """
+        async def go():
+            async def do(mc):
+                res = await mc.commands.get_autoadd_config()
+                _check(res, "čtení automatického přidávání")
+                cfg = (res.payload or {}).get("config", 0)
+                flag = (cfg | 1) if on else (cfg & ~1)
+                _check(await mc.commands.set_autoadd_config(flag, (res.payload or {}).get("max_hops")),
+                       "nastavení přepisování kontaktů")
+
+            await self.manager.call(do)
+            await self.repo.save_device_config({"overwrite_oldest": on})
+
+        await self._run("set_overwrite_oldest", {"overwrite_oldest": on}, token_id, go())
 
     # ------------------------------------------------------------ kanály
 
@@ -442,6 +500,50 @@ class DeviceActions:
 
         return await self._run("trace", {"public_key": key}, token_id, go())
 
+    async def trace_path(self, path: list[str], hash_bytes: int = 2, token_id: Optional[int] = None) -> dict:
+        """Trace po ručně zadané trase (klíče repeaterů nebo jejich začátky) a po stejné zpět.
+
+        Uzly nemusí být v companionu ani v databázi. Nenávrat paketu není chyba, ale výsledek měření
+        (received = False) – klient z opakovaných pokusů počítá úspěšnost.
+        """
+        async def go():
+            width = hash_bytes * 2
+            hops = [p.lower()[:width] for p in path]
+            full = "".join(hops + hops[-2::-1])
+            tag = random.randint(1, 0xFFFFFFFF)
+            waiter = asyncio.create_task(self.manager.wait_for(
+                (EventType.TRACE_DATA,), lambda e: (e.payload or {}).get("tag") == tag, PING_MAX_TIMEOUT + 15,
+            ))
+            await asyncio.sleep(0)  # čekání zaregistrovat dřív, než se paket vrátí
+            started = time.monotonic()
+            try:
+                # flags: velikost otisku 1 << flags (1 nebo 2 bajty)
+                async def send(mc):
+                    nonlocal started
+                    started = time.monotonic()  # od odeslání, ne od potvrzení – to může po WiFi dorazit až po odpovědi
+                    return await mc.commands.send_trace(0, tag, hash_bytes - 1, bytes.fromhex(full))
+
+                sent = await self.manager.call(send)
+                _check(sent, "odeslání trace")
+                timeout = (sent.payload or {}).get("suggested_timeout", 0) / 800
+                timeout = min(max(timeout, PING_MIN_TIMEOUT), PING_MAX_TIMEOUT)
+                done, _ = await asyncio.wait({waiter}, timeout=timeout)
+            finally:
+                if not waiter.done():
+                    waiter.cancel()
+            event = waiter.result() if done else None
+            rtt = int((time.monotonic() - started) * 1000)
+            nodes = list((event.payload or {}).get("path") or []) if event is not None else []
+            return {
+                "received": event is not None,
+                "hops": len(hops) * 2 - 1,
+                "path": nodes,  # [{hash, snr}…, {snr} = náš příjem]
+                "round_trip_ms": rtt if event is not None else None,
+                "timeout": round(timeout, 1),
+            }
+
+        return await self._run("trace_path", {"path": path, "hash_bytes": hash_bytes}, token_id, go())
+
     async def import_contact(self, card_hex: str, token_id: Optional[int] = None) -> dict:
         """Import vizitky kontaktu (export z aplikace MeshCore – advert jako hex)."""
         async def go():
@@ -481,6 +583,43 @@ class DeviceActions:
 
     # ------------------------------------------- přihlášení k room serveru / repeateru
 
+    def _path_len(self, key: str, sent=None) -> int:
+        """Počet repeaterů na trase, po které odešel požadavek; -1 = flood (trasa neznámá)."""
+        if sent is not None and (sent.payload or {}).get("type") == 1:
+            return -1
+        mc = self.manager.mc
+        length = ((mc.contacts.get(key) if mc is not None else None) or {}).get("out_path_len")
+        return -1 if length is None else length
+
+    def _reply_timeout(self, key: str, sent, low: float, high: float) -> float:
+        timeout = (sent.payload or {}).get("suggested_timeout", 0) / 800
+        if self._path_len(key, sent) != 0:
+            low = max(low, RELAYED_MIN_TIMEOUT)
+        return min(max(timeout, low), high)
+
+    async def _prepare_retry(self, key: str, name: str, sent) -> None:
+        """Před druhým pokusem zapomene trasu, po které se uzel neozval – ten pak jde floodem.
+
+        Uložená trasa může být zastaralá (uzel se přesunul, vypadl repeater po cestě) a companion
+        ji sám nezahodí. Z odpovědi na flood se naučí novou.
+        """
+        if self._path_len(key, sent) < 0:
+            logger.info("Uzel %s neodpověděl, zkouším znovu floodem", name)
+            return
+
+        async def do(mc):
+            _check(await mc.commands.reset_path(key), "reset trasy")
+
+        await self.manager.call(do)
+        await self.repo.update_contact_fields(key, out_path=None, out_path_len=-1)
+        await self._publish_contact(key)
+        logger.info("Uzel %s po uložené trase neodpověděl, zkouším znovu floodem", name)
+
+    async def settle(self, key: str) -> None:
+        """U uzlu za repeaterem chvíli počká, ať se další paket nesrazí s dozvukem předchozího."""
+        if self._path_len(key) != 0:
+            await asyncio.sleep(RELAYED_SETTLE)
+
     async def login(self, key: str, password: str, remember: bool = False, token_id: Optional[int] = None) -> dict:
         payload = {"public_key": key, "remember": remember}  # heslo do historie příkazů nepatří
         return await self._run("login", payload, token_id, self._login(key, password, remember))
@@ -502,18 +641,19 @@ class DeviceActions:
             _check(res, "odeslání přihlášení")
             return res
 
-        sent = await self.manager.call(send)
-        timeout = (sent.payload or {}).get("suggested_timeout", 0) / 800
-        timeout = min(max(timeout, LOGIN_MIN_TIMEOUT), LOGIN_MAX_TIMEOUT)
         prefix = key[:12]
-
-        # Na odpověď čekáme mimo zámek – mezitím může server dál odesílat a přijímat.
-        event = await self.manager.wait_for(
-            (EventType.LOGIN_SUCCESS, EventType.LOGIN_FAILED),
-            lambda e: (e.payload or {}).get("pubkey_prefix", prefix) == prefix,
-            timeout,
-        )
         name = row.get("name") or prefix
+        for attempt in range(2):
+            sent = await self.manager.call(send)
+            # Na odpověď čekáme mimo zámek – mezitím může server dál odesílat a přijímat.
+            event = await self.manager.wait_for(
+                (EventType.LOGIN_SUCCESS, EventType.LOGIN_FAILED),
+                lambda e: (e.payload or {}).get("pubkey_prefix", prefix) == prefix,
+                self._reply_timeout(key, sent, LOGIN_MIN_TIMEOUT, LOGIN_MAX_TIMEOUT),
+            )
+            if event is not None or attempt:
+                break
+            await self._prepare_retry(key, name, sent)
         if event is None or event.type == EventType.LOGIN_FAILED:
             error = "uzel neodpověděl" if event is None else "nesprávné heslo"
             await self.repo.save_login(key, logged_in=False, last_error=error)
@@ -595,10 +735,12 @@ class DeviceActions:
         locks = self.__dict__.setdefault("_node_locks", {})
         return locks.setdefault(key, asyncio.Lock())
 
-    async def _remote(self, key: str, what: str, send, wait_types, match_fn, types=None) -> tuple[Any, float]:
+    async def _remote(self, key: str, what: str, send, wait_types, match_fn, types=None,
+                      retry: bool = False) -> tuple[Any, float]:
         """Odešle požadavek na uzel (pod zámkem spojení) a počká na odpověď (mimo něj).
 
         send(mc) vrací MSG_SENT; match_fn(event, sent) rozhodne, zda je událost odpovědí.
+        retry: když uzel neodpoví, zkusit to ještě jednou floodem (jen pro dotazy, ne pro příkazy).
         Vrátí (událost, doba v sekundách).
         """
         row = await self.repo.get_contact(key)
@@ -619,10 +761,13 @@ class DeviceActions:
                 _check(res, what)
                 return res
 
-            sent = await self.manager.call(do)
-            timeout = (sent.payload or {}).get("suggested_timeout", 0) / 800
-            timeout = min(max(timeout, REMOTE_MIN_TIMEOUT), REMOTE_MAX_TIMEOUT)
-            event = await self.manager.wait_for(wait_types, lambda e: match_fn(e, sent), timeout)
+            for attempt in range(2 if retry else 1):
+                sent = await self.manager.call(do)
+                timeout = self._reply_timeout(key, sent, REMOTE_MIN_TIMEOUT, REMOTE_MAX_TIMEOUT)
+                event = await self.manager.wait_for(wait_types, lambda e: match_fn(e, sent), timeout)
+                if event is not None or attempt or not retry:
+                    break
+                await self._prepare_retry(key, row.get("name") or key[:12], sent)
             elapsed = round(asyncio.get_running_loop().time() - started, 2)
         if event is None:
             login = await self.repo.get_login(key) or {}
@@ -641,8 +786,8 @@ class DeviceActions:
         """Dotaz na stav repeateru / room serveru (bez zápisu do historie příkazů – i pro sledování uzlů)."""
         event, elapsed = await self._remote(
             key, "dotaz na stav",
-            lambda mc: mc.commands.send_binary_req(key, BinaryReqType.STATUS),
-            (EventType.STATUS_RESPONSE,), self._tag_match,
+            lambda mc: mc.commands.send_binary_req(key, BinaryReqType.STATUS, min_timeout=RELAYED_MIN_TIMEOUT),
+            (EventType.STATUS_RESPONSE,), self._tag_match, retry=True,
         )
         data = {k: v for k, v in (event.payload or {}).items() if k != "tag"}
         return {"public_key": key, "elapsed": elapsed, "status": data}
@@ -651,7 +796,7 @@ class DeviceActions:
         """Telemetrie uzlu (i klienta nebo senzoru, pokud ji uzel povolí)."""
         event, elapsed = await self._remote(
             key, "dotaz na telemetrii",
-            lambda mc: mc.commands.send_binary_req(key, BinaryReqType.TELEMETRY),
+            lambda mc: mc.commands.send_binary_req(key, BinaryReqType.TELEMETRY, min_timeout=RELAYED_MIN_TIMEOUT),
             (EventType.TELEMETRY_RESPONSE,), self._tag_match, types=TELEMETRY_TYPES,
         )
         return {"public_key": key, "elapsed": elapsed, "telemetry": _lpp_to_json((event.payload or {}).get("lpp"))}

@@ -91,6 +91,8 @@ class Application:
         self.companion.add_state_listener(actions.on_state)
         queue = CommandQueue(repo, self.companion, self.cfg.companion, bus, hops, actions)
         tracker = NodeTracker(repo, self.companion, actions, bus, self.cfg.tracking)
+        from .analyzer import AnalyzerSync
+        analyzer = AnalyzerSync(repo, self.cfg.analyzer, bus, hops)
 
         if not await repo.list_tokens():
             logger.warning(
@@ -108,6 +110,7 @@ class Application:
             asyncio.create_task(self._maintenance(repo), name="maintenance"),
             asyncio.create_task(queue.run(self.stop), name="queue"),
             asyncio.create_task(tracker.run(self.stop), name="tracker"),
+            asyncio.create_task(analyzer.run(self.stop), name="analyzer"),
         }
         await self.stop.wait()
         api.should_exit = True
