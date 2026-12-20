@@ -183,6 +183,26 @@ api_tokens = Table(
     **MYSQL_OPTS,
 )
 
+# Trasy ke kontaktům a jejich úspěšnost (companion si pamatuje jen jednu).
+contact_paths = Table(
+    "contact_paths", metadata,
+    Column("id", BigIntPK, primary_key=True, autoincrement=True),
+    Column("contact_key", String(64), nullable=False),
+    Column("path", String(255), nullable=False),         # hex od nás k příjemci; prázdná = přímo
+    Column("hops", Integer, nullable=False),
+    Column("hash_size", Integer, nullable=False),        # bajtů na jeden repeater (1–3)
+    Column("source", String(16), nullable=False),        # learned | incoming
+    Column("sent", Integer, nullable=False, default=0),
+    Column("acked", Integer, nullable=False, default=0),
+    Column("fail_streak", Integer, nullable=False, default=0),   # neúspěchů po sobě
+    Column("first_seen_at", UTCDateTime, nullable=False),
+    Column("last_seen_at", UTCDateTime, nullable=False),
+    Column("last_ok_at", UTCDateTime),
+    Column("last_fail_at", UTCDateTime),
+    Index("ux_contact_paths", "contact_key", "hash_size", "path", unique=True),
+    **MYSQL_OPTS,
+)
+
 # Přihlášení k room serverům a repeaterům.
 remote_logins = Table(
     "remote_logins", metadata,

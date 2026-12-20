@@ -27,6 +27,7 @@ companion:
   allow_device_change: false  # true = povolit jiný companion, než je uložený v DB
   auto_add_contacts_on_send: true  # DM kontaktu, který není v companionu, ho tam nejdřív přidá
   dm_max_attempts: 3          # pokusy o doručení DM; poslední jde floodem
+  dm_smart_paths: true        # pamatovat si víc tras ke kontaktu a při pokusech je střídat
   message_expiry_minutes: 10  # zpráva, která do této doby neodejde, skončí jako failed
   max_text_bytes: 160         # limit firmwaru v bajtech UTF-8 (emoji = 4 B); u kanálu včetně „jméno: “
 

@@ -198,7 +198,9 @@ Odpověď `202` vrátí uloženou zprávu (`status: pending`) a `command_id`. Zp
 - `pending` → `sent`: zpráva odešla. Kanálové zprávy nemají potvrzení, tím končí.
 - `sent` → `acked`: příjemce DM potvrdil doručení.
 - U kanálových zpráv server ještě 2 minuty po odeslání počítá, kolikrát companion zaslechl jejich opakování repeatery: `heard_repeats` (počet) a `heard_by` (repeatery jako u `hops`, s jmény z kontaktů). Každé nové opakování ohlásí `message.status`. Je to náhrada potvrzení, že zpráva odešla do sítě; funguje jen se zapnutým `companion.decrypt_channel_logs`.
-- `failed`: s důvodem v `error`. Zpráva neodešla do `companion.message_expiry_minutes` (výchozí 10 min) nebo DM nikdo nepotvrdil ani po `companion.dm_max_attempts` pokusech (výchozí 3; poslední jde floodem). Pozdní potvrzení zprávu dodatečně označí `acked`.
+- `failed`: s důvodem v `error`. Zpráva neodešla do `companion.message_expiry_minutes` (výchozí 10 min) nebo DM nikdo nepotvrdil ani po `companion.dm_max_attempts` pokusech (výchozí 3; poslední jde floodem). Pokusy předtím střídají trasy, které si server ke kontaktu pamatuje i s jejich úspěšností (`companion.dm_smart_paths`, výchozí zapnuto). Pozdní potvrzení zprávu dodatečně označí `acked`.
+
+Zprávu, kterou aplikace odešle přímo přes companion (Bluetooth, USB), firmware ostatním připojeným programům neohlásí. Aplikace ji může předat dodatečně přes `POST /api/v1/messages/sent`; server si uloží jen kopii, nic nevysílá.
 
 Délka textu je omezená firmwarem na 160 bajtů UTF-8 (emoji = 4 B). Do kanálu se odesílá `jméno: text`, proto je tam limit kratší o jméno nodu; delší text API odmítne (firmware by ho tiše ořízl). DM jde jen kontaktu, který je v companionu (`on_device`).
 

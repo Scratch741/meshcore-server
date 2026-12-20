@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -229,6 +230,68 @@ async def send_message(
 
     data, cmd_id = await ctx.queue.enqueue_message(msg, principal.token_id)
     return {"message": data, "command_id": cmd_id}
+
+
+class SentCopy(BaseModel):
+    kind: Literal["channel", "dm", "room"]
+    to: str = Field(min_length=1, max_length=64, description="kanál: jméno; DM a room: public key kontaktu nebo jeho prefix")
+    text: str = Field(min_length=1, max_length=512)
+    sender_ts: int = Field(ge=1, le=0xFFFFFFFF, description="čas ve zprávě (unix s), spolu s textem ji určuje")
+    at: int = Field(ge=1, description="kdy zpráva odešla (unix ms)")
+    status: Literal["sent", "acked", "failed"]
+    attempts: int = Field(1, ge=0, le=100)
+    error: Optional[str] = Field(None, max_length=200)
+    heard_repeats: int = Field(0, ge=0, le=100000)
+    heard_by: list[Annotated[str, Field(pattern="^[0-9a-f]{2,6}$")]] = Field([], max_length=64)
+
+
+class SentCopies(BaseModel):
+    node: str = Field(pattern="^[0-9a-f]{12,64}$", description="začátek public key companionu, přes který zprávy odešly")
+    items: list[SentCopy] = Field(min_length=1, max_length=100)
+
+
+@router.post("/messages/sent")
+async def add_sent_copies(
+    body: SentCopies, ctx: ServerContext = Depends(get_ctx), _: Principal = Depends(require("write")),
+):
+    """Kopie zpráv, které aplikace odeslala přímo přes companion (Bluetooth, USB). Do sítě nic nejde.
+
+    Companion text takové zprávy ostatním připojeným programům neohlásí. Opakované předání téže zprávy ji
+    nezdvojí, jen posune stav. Položka, kterou nejde uložit, má v odpovědi id null a důvod v error.
+    """
+    device = await ctx.repo.get_device()
+    if device is None or not device["public_key"].startswith(body.node):
+        raise HTTPException(status.HTTP_409_CONFLICT, "server používá jiný companion")
+    channels = {c["name"]: c["idx"] for c in await ctx.repo.list_channels()}
+    now = utcnow()
+    result = []
+    for x in body.items:
+        row = {
+            "kind": x.kind, "direction": "out", "sender_name": (device.get("name") or "")[:64] or None,
+            "text": x.text, "txt_type": 0, "sender_ts": x.sender_ts,
+            "received_at": min(now, datetime.fromtimestamp(min(x.at / 1000, now.timestamp()), tz=timezone.utc)),
+            "status": x.status, "attempts": x.attempts, "error": x.error if x.status == "failed" else None,
+            "heard_repeats": x.heard_repeats, "heard_by": ",".join(x.heard_by)[:255] or None,
+        }
+        if x.kind == "channel":
+            if x.to not in channels:
+                result.append({"id": None, "new": False, "error": f"kanál {x.to} v companionu není"})
+                continue
+            row["channel_idx"] = channels[x.to]
+            peer = x.to
+        else:
+            key = x.to.lower()
+            contact = await ctx.repo.find_contact_by_prefix(key) if len(key) >= 12 else None
+            if contact is None:
+                result.append({"id": None, "new": False, "error": "kontakt nenalezen"})
+                continue
+            row.update(contact_key=contact["public_key"], contact_prefix=contact["public_key"][:12])
+            peer = contact["public_key"]
+        row["dedup_hash"] = "copy:" + hashlib.sha256(
+            "\0".join((x.kind, peer, str(x.sender_ts), x.text)).encode("utf-8")).hexdigest()[:56]
+        msg_id, new = await ctx.queue.add_copy(row)
+        result.append({"id": msg_id, "new": new, "error": None})
+    return {"items": result}
 
 
 @router.get("/commands/{cmd_id}")

@@ -174,6 +174,26 @@ class Repository:
             )).scalar_one()
             return msg_id
 
+    async def save_copy(self, row: dict) -> tuple[int, bool, bool]:
+        """Kopie zprávy odeslané mimo server; vrátí (id, nová, změněná). Opakované předání jen posune stav dál."""
+        order = {"sent": 0, "failed": 1, "acked": 2}
+        msg_id = await self.insert_message(row)
+        if msg_id is not None:
+            return msg_id, True, True
+        m = s.messages
+        async with self.engine.begin() as conn:
+            old = (await conn.execute(select(m).where(m.c.dedup_hash == row["dedup_hash"]))).mappings().one()
+            values = {}
+            if order[row["status"]] > order.get(old["status"], 2):
+                values.update(status=row["status"], error=row["error"])
+            if row["attempts"] > old["attempts"]:
+                values["attempts"] = row["attempts"]
+            if row["heard_repeats"] > (old["heard_repeats"] or 0):
+                values.update(heard_repeats=row["heard_repeats"], heard_by=row["heard_by"])
+            if values:
+                await conn.execute(update(m).where(m.c.id == old["id"]).values(**values))
+            return old["id"], False, bool(values)
+
     async def insert_advert(self, row: dict) -> int:
         async with self.engine.begin() as conn:
             result = await conn.execute(s.adverts.insert(), row)
@@ -438,6 +458,7 @@ class Repository:
     async def delete_contact(self, public_key: str) -> bool:
         """Smaže kontakt z DB. Zprávy zůstanou (mají vlastní kopii klíče a jména)."""
         async with self.engine.begin() as conn:
+            await conn.execute(delete(s.contact_paths).where(s.contact_paths.c.contact_key == public_key))
             result = await conn.execute(delete(s.contacts).where(s.contacts.c.public_key == public_key))
             return (result.rowcount or 0) > 0
 
@@ -666,6 +687,50 @@ class Repository:
         async with self.engine.begin() as conn:
             await _upsert(conn, s.remote_logins, [{"contact_key": key, "updated_at": utcnow(), **values}],
                           ["contact_key"])
+
+    # ------------------------------------------------------- trasy kontaktů
+
+    async def list_paths(self, key: str) -> list[dict]:
+        p = s.contact_paths
+        async with self.engine.connect() as conn:
+            return [dict(r) for r in (await conn.execute(
+                select(p).where(p.c.contact_key == key).order_by(p.c.id)
+            )).mappings()]
+
+    async def save_path(self, key: str, path: str, hops: int, size: int, source: str, now: datetime,
+                        confirmed: bool) -> bool:
+        """Uloží trasu; vrátí True, když je nová. U známé jen obnoví čas (confirmed) a povýší ji na naučenou."""
+        p = s.contact_paths
+        async with self.engine.begin() as conn:
+            if await _insert_ignore(conn, p, {
+                "contact_key": key, "path": path, "hops": hops, "hash_size": size, "source": source,
+                "sent": 0, "acked": 0, "fail_streak": 0, "first_seen_at": now, "last_seen_at": now,
+            }):
+                return True
+            if confirmed:
+                values = {"last_seen_at": now}
+                if source == "learned":
+                    values.update(source=source, fail_streak=0)
+                await conn.execute(update(p).where(
+                    p.c.contact_key == key, p.c.hash_size == size, p.c.path == path).values(**values))
+            return False
+
+    async def path_sent(self, path_id: int) -> None:
+        p = s.contact_paths
+        async with self.engine.begin() as conn:
+            await conn.execute(update(p).where(p.c.id == path_id).values(sent=p.c.sent + 1))
+
+    async def path_result(self, path_id: int, ok: bool, now: datetime) -> None:
+        p = s.contact_paths
+        values = ({"acked": p.c.acked + 1, "fail_streak": 0, "last_ok_at": now} if ok
+                  else {"fail_streak": p.c.fail_streak + 1, "last_fail_at": now})
+        async with self.engine.begin() as conn:
+            await conn.execute(update(p).where(p.c.id == path_id).values(**values))
+
+    async def delete_paths(self, ids: list[int]) -> None:
+        if ids:
+            async with self.engine.begin() as conn:
+                await conn.execute(delete(s.contact_paths).where(s.contact_paths.c.id.in_(ids)))
 
     # ------------------------------------------------------- sledované uzly
 

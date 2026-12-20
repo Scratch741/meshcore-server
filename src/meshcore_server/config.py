@@ -67,6 +67,7 @@ class CompanionConfig(_Strict):
     allow_device_change: bool = False   # povolit připojení jiného companionu, než je v DB
     auto_add_contacts_on_send: bool = True  # DM kontaktu mimo companion ho tam nejdřív přidá
     dm_max_attempts: int = Field(3, ge=1, le=10)        # pokusy o doručení DM (poslední floodem)
+    dm_smart_paths: bool = True         # pamatovat si víc tras ke kontaktu a střídat je při pokusech o doručení
     message_expiry_minutes: int = Field(10, ge=1)       # jak dlouho může zpráva čekat na odeslání
     # MAX_TEXT_LEN firmwaru (bajty UTF-8). U kanálu se do něj počítá i „jméno: “.
     max_text_bytes: int = Field(160, ge=10, le=160)

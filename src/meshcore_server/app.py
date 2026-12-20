@@ -15,6 +15,7 @@ from .companion import CompanionManager
 from .companion.event_log import EventLogger
 from .companion.ingest import Ingest
 from .companion.actions import DeviceActions
+from .companion.paths import PathBook
 from .companion.queue import CommandQueue
 from .companion.tracker import NodeTracker
 from .config import Config
@@ -85,11 +86,12 @@ class Application:
         tokens = TokenService(repo)
         hops = HopResolver(repo)
 
-        ingest = Ingest(repo, self.cfg.companion, bus, hops)
+        paths = PathBook(repo) if self.cfg.companion.dm_smart_paths else None
+        ingest = Ingest(repo, self.cfg.companion, bus, hops, paths)
         ingest.attach(self.companion)
         actions = DeviceActions(repo, self.companion, bus, hops)
         self.companion.add_state_listener(actions.on_state)
-        queue = CommandQueue(repo, self.companion, self.cfg.companion, bus, hops, actions)
+        queue = CommandQueue(repo, self.companion, self.cfg.companion, bus, hops, actions, paths)
         tracker = NodeTracker(repo, self.companion, actions, bus, self.cfg.tracking)
         from .analyzer import AnalyzerSync
         analyzer = AnalyzerSync(repo, self.cfg.analyzer, bus, hops)

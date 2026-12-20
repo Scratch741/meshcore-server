@@ -103,18 +103,21 @@ def public_battery(info: Optional[dict]) -> Optional[dict]:
 
 class Ingest:
     def __init__(
-        self, repo: Repository, cfg: "CompanionConfig", bus: Optional["EventBus"] = None, hops=None
+        self, repo: Repository, cfg: "CompanionConfig", bus: Optional["EventBus"] = None, hops=None, paths=None
     ) -> None:
         self.repo = repo
         self.cfg = cfg
         self.bus = bus
         self.hops = hops  # HopResolver – doplní jména repeaterů do trasy
+        self.paths = paths  # PathBook – paměť tras pro odesílání soukromých zpráv
+        # Otisk paketu nedávné soukromé zprávy → (čas, klíč odesílatele): další kopie přijdou jinými trasami.
+        self._dm_senders: dict[bytes, tuple[float, str]] = {}
         self.manager: Optional["CompanionManager"] = None
         self._refresh_task: Optional[asyncio.Task] = None
         self._contacts_lastmod = 0
         # Public key companionu, který prošel kontrolou; jen jeho data se ukládají.
         self._approved_key: Optional[str] = None
-        # Zachycené pakety soukromých zpráv (RX log) pro dohledání trasy: (čas, odesílatel 1 B, skoků, trasa, SNR)
+        # Zachycené pakety soukromých zpráv (RX log) pro dohledání trasy: (čas, odesílatel 1 B, skoků, trasa, SNR, obsah paketu, bajtů na skok)
         self._dm_logs: deque = deque(maxlen=64)
 
     def attach(self, manager: "CompanionManager") -> None:
@@ -210,6 +213,8 @@ class Ingest:
 
         if contacts:
             await self.repo.upsert_contacts(contacts.values(), on_device=True)
+            if self.paths is not None:
+                await self.paths.from_contacts(contacts.values())
         off = await self.repo.mark_contacts_off_device(contacts.keys())
         await self.repo.replace_channels(channels)
         self._contacts_lastmod = max((c.get("lastmod", 0) for c in contacts.values()), default=0)
@@ -261,6 +266,7 @@ class Ingest:
             await self._battery(p)
         elif t == EventType.RX_LOG_DATA:
             self._remember_dm_log(p)
+            await self._learn_path(p)
         elif t == EventType.CONTACT_MSG_RECV:
             if p.get("txt_type") == 1:
                 return  # odpověď na CLI příkaz – nepatří do zpráv, vrací ji API /cli
@@ -269,6 +275,8 @@ class Ingest:
             # úvodní i průběžné (lastmod) načtení kontaktů
             if isinstance(event.payload, dict) and event.payload:
                 await self.repo.upsert_contacts(event.payload.values(), on_device=True)
+                if self.paths is not None:
+                    await self.paths.from_contacts(event.payload.values())
             lastmod = (event.attributes or {}).get("lastmod")
             if lastmod:
                 self._contacts_lastmod = lastmod
@@ -281,6 +289,8 @@ class Ingest:
             await self._advert(p.get("public_key"), None)
             self._schedule_contact_refresh()
         elif t == EventType.PATH_UPDATE:
+            if self.paths is not None:
+                self.paths.mark_updated(p.get("public_key"))
             self._schedule_contact_refresh()
         elif t == EventType.CONTACT_DELETED:
             key = p.get("pubkey") or p.get("public_key")
@@ -342,9 +352,39 @@ class Ingest:
             path = path.hex()
         if not path:
             return
-        self._dm_logs.append((time.monotonic(), payload[1:2].hex(), hops, path, log.get("snr")))
+        self._dm_logs.append((time.monotonic(), payload[1:2].hex(), hops, path, log.get("snr"),
+                              bytes(payload), int(log.get("path_hash_size") or 1)))
 
-    def _dm_path(self, prefix: str, hops: Any, snr: Any) -> Optional[str]:
+    async def _learn_path(self, log: dict) -> None:
+        """Obrácená trasa zachyceného paketu jako možná cesta k odesílateli.
+
+        Advert nese celý klíč odesílatele. U soukromé zprávy ho z paketu neznáme, tady se proto berou jen
+        další kopie té, kterou už companion doručil (viz _learn_dm_paths).
+        """
+        payload = log.get("pkt_payload")
+        if self.paths is None or log.get("route_type") not in (0, 1) or not isinstance(payload, (bytes, bytearray)):
+            return
+        key = None
+        if log.get("payload_type") == 4 and len(payload) >= 100:
+            key = bytes(payload[:32]).hex()
+            contact = self.manager.mc.contacts.get(key) if self.manager and self.manager.mc else None
+            if not contact or contact.get("type") not in (1, 3):
+                return  # jen lidé a room servery, kterým se dá psát
+        elif log.get("payload_type") == 2:
+            at, key = self._dm_senders.get(bytes(payload), (0.0, None))
+            if key is None or time.monotonic() - at > self.DM_LOG_WINDOW:
+                return
+        if key:
+            await self.paths.incoming(key, log.get("path") or "", log.get("path_len") or 0, int(log.get("path_hash_size") or 1))
+
+    async def _learn_dm_paths(self, key: str, packet: bytes) -> None:
+        now = time.monotonic()
+        self._dm_senders = {k: v for k, v in self._dm_senders.items() if now - v[0] <= self.DM_LOG_WINDOW}
+        self._dm_senders[packet] = (now, key)
+        for x in [x for x in self._dm_logs if x[5] == packet]:
+            await self.paths.incoming(key, x[3], x[2], x[6])
+
+    def _dm_path(self, prefix: str, hops: Any, snr: Any) -> Optional[tuple]:
         if not prefix or not isinstance(hops, int) or not 0 < hops < 64:
             return None
         now = time.monotonic()
@@ -352,8 +392,7 @@ class Ingest:
         if not hits:
             return None
         best = next((x for x in hits if snr is not None and x[4] is not None and abs(float(x[4]) - float(snr)) < 0.3), hits[0])
-        self._dm_logs.remove(best)
-        return best[3]
+        return best
 
     async def _direct_message(self, p: dict) -> None:
         prefix = (p.get("pubkey_prefix") or "").lower()
@@ -363,6 +402,7 @@ class Ingest:
         sender_ts = p.get("sender_timestamp")
         contact = await self._resolve_contact(prefix)
         now = utcnow()
+        heard = self._dm_path(prefix, p.get("path_len"), p.get("SNR"))
         is_room = bool(contact) and contact.get("type") == 3
         sender_name = contact.get("name") if contact else None
         author = None
@@ -383,7 +423,7 @@ class Ingest:
             "sender_ts": sender_ts,
             "received_at": now,
             "path_len": p.get("path_len"),
-            "path": _path_str(p.get("path")) or self._dm_path(prefix, p.get("path_len"), p.get("SNR")),
+            "path": _path_str(p.get("path")) or (heard[3] if heard else None),
             "snr": p.get("SNR"),
             "rssi": p.get("RSSI"),
             "status": "received",
@@ -397,6 +437,8 @@ class Ingest:
             return
         if contact:
             await self.repo.touch_contact_message(contact["public_key"], now)
+            if self.paths is not None and heard:
+                await self._learn_dm_paths(contact["public_key"], heard[5])
         await self._publish_message(msg_id)
 
     async def _publish_message(self, msg_id: int) -> None:
