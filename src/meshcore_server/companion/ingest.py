@@ -379,6 +379,7 @@ class Ingest:
         if key:
             await self.paths.incoming(key, log.get("path") or "", log.get("path_len") or 0, int(log.get("path_hash_size") or 1))
 
+    CLOCK_LIMIT = 2**31 - 1  # s; nesmyslný čas uzlu (rok 2095 a dál) by se nevešel do sloupce ani do 32bitového čísla v aplikacích
     CLOCK_EVERY = 600  # s; odchylka se ukládá nejvýš jednou za 10 minut, pokud se o minutu nezměnila
 
     async def _clock(self, log: dict) -> None:
@@ -391,7 +392,7 @@ class Ingest:
         if log.get("payload_type") != 4 or not isinstance(payload, (bytes, bytearray)) or len(payload) < 100:
             return
         key = bytes(payload[:32]).hex(); ts = int.from_bytes(payload[32:36], "little")
-        now = time.time(); offset = ts - int(now)
+        now = time.time(); offset = max(-self.CLOCK_LIMIT, min(self.CLOCK_LIMIT, ts - int(now)))
         last = self._clocks.get(key)
         if last is not None and now - last[0] < self.CLOCK_EVERY and abs(last[1] - offset) < 60:
             return

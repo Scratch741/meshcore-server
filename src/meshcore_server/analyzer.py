@@ -109,6 +109,9 @@ class AnalyzerSync:
     async def sync(self) -> tuple[int, int, int]:
         items = await asyncio.to_thread(self._fetch)
         nodes = parse_nodes(items, self.cfg.max_age_days, datetime.now(timezone.utc))
+        if not nodes:
+            # Prázdný seznam je porucha analyzeru, ne prázdná síť; dříve doplněné uzly se kvůli ní nesmí smazat.
+            raise ValueError("analyzer nevrátil žádný použitelný uzel")
         device = await self.repo.get_device() or {}
         own = str(device.get("public_key") or "").lower()
         nodes = [n for n in nodes if n["public_key"] != own]
