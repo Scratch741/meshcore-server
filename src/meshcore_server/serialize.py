@@ -108,6 +108,8 @@ def contact(row: dict) -> dict:
         "first_seen_at": row.get("first_seen_at"),
         "updated_at": row.get("updated_at"),
         "source": row.get("source"),
+        "clock_offset": row.get("clock_offset"),
+        "clock_at": row.get("clock_at"),
     })
 
 

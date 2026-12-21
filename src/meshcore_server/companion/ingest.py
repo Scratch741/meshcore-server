@@ -112,6 +112,7 @@ class Ingest:
         self.paths = paths  # PathBook – paměť tras pro odesílání soukromých zpráv
         # Otisk paketu nedávné soukromé zprávy → (čas, klíč odesílatele): další kopie přijdou jinými trasami.
         self._dm_senders: dict[bytes, tuple[float, str]] = {}
+        self._clocks: dict[str, tuple[float, int]] = {}  # klíč → (kdy uloženo, odchylka)
         self.manager: Optional["CompanionManager"] = None
         self._refresh_task: Optional[asyncio.Task] = None
         self._contacts_lastmod = 0
@@ -267,6 +268,7 @@ class Ingest:
         elif t == EventType.RX_LOG_DATA:
             self._remember_dm_log(p)
             await self._learn_path(p)
+            await self._clock(p)
         elif t == EventType.CONTACT_MSG_RECV:
             if p.get("txt_type") == 1:
                 return  # odpověď na CLI příkaz – nepatří do zpráv, vrací ji API /cli
@@ -376,6 +378,30 @@ class Ingest:
                 return
         if key:
             await self.paths.incoming(key, log.get("path") or "", log.get("path_len") or 0, int(log.get("path_hash_size") or 1))
+
+    CLOCK_EVERY = 600  # s; odchylka se ukládá nejvýš jednou za 10 minut, pokud se o minutu nezměnila
+
+    async def _clock(self, log: dict) -> None:
+        """Odchylka hodin uzlu: čas v advertu (podle hodin uzlu) proti okamžiku příjmu.
+
+        Advert se šíří sítí sekundy, takže přesnost je v desítkách sekund. První kopie advertu má nejmenší zpoždění,
+        pozdější kopie stejného advertu se proto do 10 minut neukládají.
+        """
+        payload = log.get("pkt_payload")
+        if log.get("payload_type") != 4 or not isinstance(payload, (bytes, bytearray)) or len(payload) < 100:
+            return
+        key = bytes(payload[:32]).hex(); ts = int.from_bytes(payload[32:36], "little")
+        now = time.time(); offset = ts - int(now)
+        last = self._clocks.get(key)
+        if last is not None and now - last[0] < self.CLOCK_EVERY and abs(last[1] - offset) < 60:
+            return
+        self._clocks[key] = (now, offset)
+        if len(self._clocks) > 5000:
+            self._clocks.clear()
+        if await self.repo.update_contact_fields(key, clock_offset=offset, clock_at=utcnow()) and self.bus is not None:
+            row = await self.repo.get_contact(key)
+            if row:
+                await self._publish("contact.updated", serialize.contact(row))
 
     async def _learn_dm_paths(self, key: str, packet: bytes) -> None:
         now = time.monotonic()

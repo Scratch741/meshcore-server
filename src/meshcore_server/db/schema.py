@@ -72,6 +72,8 @@ contacts = Table(
     Column("first_seen_at", UTCDateTime, nullable=False),
     Column("updated_at", UTCDateTime, nullable=False),
     Column("source", String(16)),   # odkud kontakt známe, když ne z vlastního advertu: analyzer
+    Column("clock_offset", Integer),  # o kolik sekund jdou hodiny uzlu napřed (záporné = pozadu), podle posledního zachyceného advertu
+    Column("clock_at", UTCDateTime),  # kdy se odchylka hodin naposledy změřila
     Index("ix_contacts_name", "name"),
     **MYSQL_OPTS,
 )
