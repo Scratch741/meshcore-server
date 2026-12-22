@@ -8,6 +8,7 @@ a před odesláním přímé zprávy companionu nastaví tu nejlepší. Trasy po
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 import logging
 from typing import Iterable, Optional
@@ -23,6 +24,10 @@ BAD_STREAK = 3                        # tolik neúspěchů po sobě trasu odstav
 BAD_REST = timedelta(hours=24)        # …na tuto dobu
 HALF_LIFE_DAYS = 7.0                  # stáří, po kterém má trasa poloviční váhu
 MAX_PATH_BYTES = 64
+SHORT_HOPS = 1                        # do tolika repeaterů je trasa spolehlivá i po čase
+GOOD_RATE = 0.4                       # úspěšnost, od které má smysl začít delší trasou
+FRESH_LEARNED = timedelta(minutes=30)  # právě naučená, ještě nevyzkoušená trasa
+FRESH_ANY = timedelta(hours=6)        # trasa, kterou má smysl zkusit po neúspěšném floodu
 
 
 def reverse(path: str, size: int) -> str:
@@ -39,6 +44,15 @@ def trusted(row: dict) -> bool:
     return row["source"] == LEARNED or row["acked"] > 0
 
 
+def promising(row: dict, now: datetime) -> bool:
+    """Má smysl začít touto trasou, nebo by se jen ztratil čas?"""
+    if row["hops"] <= SHORT_HOPS:
+        return True
+    if row["fail_streak"] == 0 and row["acked"] > 0 and row["acked"] >= GOOD_RATE * row["sent"]:
+        return True
+    return row["sent"] == 0 and now - row["last_seen_at"] < FRESH_LEARNED
+
+
 def score(row: dict, now: datetime) -> float:
     """Odhad úspěšnosti: potvrzené ku odeslaným, snížený stářím a neúspěchy po sobě."""
     rate = (row["acked"] + (1.2 if row["source"] == LEARNED else 0.6)) / (row["sent"] + 2)
@@ -50,21 +64,31 @@ def score(row: dict, now: datetime) -> float:
 def choose(rows: Iterable[dict], attempt: int, attempts: int, tried: set[int], now: datetime) -> Optional[dict]:
     """Trasa pro daný pokus (od 0), None = flood.
 
-    První pokus jde jen po trase, která už fungovala. Další zkouší ostatní trasy, i obrácené příchozí; když
-    žádná nezkoušená nezbývá, zopakuje nejlepší. Poslední pokus (je-li jich víc) jde vždy floodem.
+    Trasy přes víc repeaterů rychle stárnou (z měření vyšla přímo po trase jen asi každá šestnáctá zpráva, floodem
+    každá třetí). Po trase se proto jde jen tehdy, když má šanci:
+      1. pokus – trasa, která se osvědčila, krátká (nejvýš jeden repeater), nebo právě naučená
+      2. pokus – flood; jen krátká trasa, která už fungovala, dostane ještě jednu příležitost
+      3. pokus – čerstvá nezkoušená trasa, i obrácená příchozí; bez ní flood
+      další a poslední pokus (je-li jich víc) – vždy flood
     """
     if attempts > 1 and attempt >= attempts - 1:
         return None
     ranked = sorted((r for r in rows if usable(r, now)), key=lambda r: score(r, now), reverse=True)
     if attempt == 0:
-        ranked = [r for r in ranked if trusted(r)]
-    fresh = [r for r in ranked if r["id"] not in tried]
-    return (fresh or ranked or [None])[0]
+        good = [r for r in ranked if trusted(r) and promising(r, now)]
+    elif attempt == 1:
+        good = [r for r in ranked if r["hops"] <= SHORT_HOPS and r["acked"] > 0]
+    elif attempt == 2:
+        good = [r for r in ranked if r["id"] not in tried and now - r["last_seen_at"] < FRESH_ANY]
+    else:
+        good = []
+    return good[0] if good else None
 
 
 class PathBook:
     def __init__(self, repo: Repository) -> None:
         self.repo = repo
+        self._lock = asyncio.Lock()
         self._updated: set[str] = set()  # kontakty, u kterých companion ohlásil nově naučenou trasu
 
     def mark_updated(self, key: Optional[str]) -> None:
@@ -97,12 +121,13 @@ class PathBook:
         if not 1 <= size <= 3 or len(path) != hops * size * 2 or len(path) > MAX_PATH_BYTES * 2:
             return
         now = utcnow()
-        if await self.repo.save_path(key, path, hops, size, source, now, confirmed):
-            rows = await self.repo.list_paths(key)
-            if len(rows) > KEEP:
-                # nová trasa má zůstat, jinak by plná paměť nic nového nepustila
-                old = sorted((r for r in rows if r["path"] != path), key=lambda r: score(r, now))
-                await self.repo.delete_paths([r["id"] for r in old[:len(rows) - KEEP]])
+        async with self._lock:  # souběžné adverty by jinak každý zvlášť mazaly přebytek a zmizelo by jich víc
+            if await self.repo.save_path(key, path, hops, size, source, now, confirmed):
+                rows = await self.repo.list_paths(key)
+                if len(rows) > KEEP:
+                    # nová trasa má zůstat, jinak by plná paměť nic nového nepustila
+                    old = sorted((r for r in rows if r["path"] != path), key=lambda r: score(r, now))
+                    await self.repo.delete_paths([r["id"] for r in old[:len(rows) - KEEP]])
 
     async def pick(self, key: str, attempt: int, attempts: int, tried: set[int]) -> Optional[dict]:
         return choose(await self.repo.list_paths(key), attempt, attempts, tried, utcnow())

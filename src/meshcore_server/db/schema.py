@@ -114,6 +114,8 @@ messages = Table(
     Column("error", Text),                              # důvod selhání odeslání
     Column("heard_repeats", Integer, nullable=False, default=0),  # kolikrát companion zaslechl opakování
     Column("heard_by", String(255)),                    # hashe repeaterů, od kterých ji zaslechl (čárkou)
+    Column("delivery", String(16)),                     # DM: waiting = čeká na příjemce | probable = nejspíš doručeno
+    Column("next_try_at", UTCDateTime),                 # DM: kdy server zkusí doručení znovu (null = až se příjemce ozve)
     Column("dedup_hash", String(64), nullable=False, unique=True),
     Index("ix_messages_dm", "kind", "contact_prefix", "received_at"),
     Index("ix_messages_channel", "kind", "channel_idx", "received_at"),

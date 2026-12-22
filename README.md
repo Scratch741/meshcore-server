@@ -198,7 +198,17 @@ Odpověď `202` vrátí uloženou zprávu (`status: pending`) a `command_id`. Zp
 - `pending` → `sent`: zpráva odešla. Kanálové zprávy nemají potvrzení, tím končí.
 - `sent` → `acked`: příjemce DM potvrdil doručení.
 - U kanálových zpráv server ještě 2 minuty po odeslání počítá, kolikrát companion zaslechl jejich opakování repeatery: `heard_repeats` (počet) a `heard_by` (repeatery jako u `hops`, s jmény z kontaktů). Každé nové opakování ohlásí `message.status`. Je to náhrada potvrzení, že zpráva odešla do sítě; funguje jen se zapnutým `companion.decrypt_channel_logs`.
-- `failed`: s důvodem v `error`. Zpráva neodešla do `companion.message_expiry_minutes` (výchozí 10 min) nebo DM nikdo nepotvrdil ani po `companion.dm_max_attempts` pokusech (výchozí 3; poslední jde floodem). Pokusy předtím střídají trasy, které si server ke kontaktu pamatuje i s jejich úspěšností (`companion.dm_smart_paths`, výchozí zapnuto). Pozdní potvrzení zprávu dodatečně označí `acked`.
+- `failed`: s důvodem v `error`. Zpráva do kanálu nebo room serveru neodešla do `companion.message_expiry_minutes` (výchozí 10 min), nebo DM neodešla či ji příjemce nepotvrdil do `companion.dm_persist_hours` (výchozí 24 h). Pozdní potvrzení zprávu dodatečně označí `acked`.
+
+**Doručování DM** nepotřebuje internet, řídí se jen tím, co slyší companion:
+
+1. *Rychlé pokusy*: dokud síť zprávu čtyřikrát nerozšíří, nejvýš 8 (`companion.dm_max_attempts`). Po trase jde jen první pokus, a to když se trasa osvědčila, je krátká nebo právě naučená (`companion.dm_smart_paths`); další jdou floodem. Když companion zaslechne, že DM někdo zopakoval (`heard_repeats`), server čeká na potvrzení až 20 s, jinak zkusí další pokus už po 8 s a do čtyř se ten bez ozvěny nepočítá. Jednomu kontaktu jde vždy jen jedna zpráva naráz.
+2. *Odložené doručování*: zpráva zůstane `sent` s `delivery: "waiting"`. Server ji zkouší šestkrát s odstupem od 1 minuty do 2 hodin (čas dalšího pokusu je v `next_try_at`) a navíc pokaždé, když se příjemce ozve advertem, zprávou nebo v kanálu.
+3. `delivery: "probable"`: potvrzení nedorazilo, ale observeři veřejného analyzeru zachytili odpověď příjemce. Vyžaduje internet a `analyzer.delivery_check`; je to jen nápověda navíc.
+
+`POST /api/v1/messages/{id}/delivery` s `{"action": "now"}` zkusí nepotvrzenou DM doručit hned (i dříve vzdanou), `{"action": "stop"}` další pokusy zastaví. Všechny pokusy nesou stejný čas zprávy, takže je aplikace příjemce pozná jako tutéž zprávu. Room server starší zprávu po novější zahodí, proto se u něj odložené doručování nepoužívá.
+
+Zprávu do kanálu, kterou do 15 s nezopakuje žádný repeater, pošle server jednou znovu (`companion.channel_repeat`). Paket je totožný, kdo ho už slyšel, ten ho zahodí.
 
 Zprávu, kterou aplikace odešle přímo přes companion (Bluetooth, USB), firmware ostatním připojeným programům neohlásí. Aplikace ji může předat dodatečně přes `POST /api/v1/messages/sent`; server si uloží jen kopii, nic nevysílá.
 

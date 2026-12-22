@@ -66,7 +66,9 @@ class CompanionConfig(_Strict):
     decrypt_channel_logs: bool = True   # doplnit u kanálových zpráv trasu, SNR a RSSI
     allow_device_change: bool = False   # povolit připojení jiného companionu, než je v DB
     auto_add_contacts_on_send: bool = True  # DM kontaktu mimo companion ho tam nejdřív přidá
-    dm_max_attempts: int = Field(3, ge=1, le=10)        # pokusy o doručení DM (poslední floodem)
+    dm_max_attempts: int = Field(10, ge=1, le=10)       # nejvýš rychlých pokusů o doručení DM (víc než 8 jen u room serveru)
+    dm_persist_hours: int = Field(24, ge=0, le=168)     # jak dlouho nepotvrzenou DM doručovat, i když se příjemce ozve později; 0 = vzdát ji po dm_max_attempts
+    channel_repeat: bool = True         # zprávu do kanálu, kterou nezopakoval žádný repeater, poslat jednou znovu
     dm_smart_paths: bool = True         # pamatovat si víc tras ke kontaktu a střídat je při pokusech o doručení
     message_expiry_minutes: int = Field(10, ge=1)       # jak dlouho může zpráva čekat na odeslání
     # MAX_TEXT_LEN firmwaru (bajty UTF-8). U kanálu se do něj počítá i „jméno: “.
@@ -138,6 +140,7 @@ class AnalyzerConfig(_Strict):
     enabled: bool = True
     url: str = "https://analyzer.meshcore.cz"
     interval_hours: int = Field(6, ge=1)     # jak často stahovat seznam uzlů
+    delivery_check: bool = True              # u nepotvrzené soukromé zprávy dohledat, jestli observeři nezachytili odpověď příjemce
     max_age_days: int = Field(30, ge=0)     # uzly, které analyzer neslyšel déle, vynechat (0 = všechny)
 
 

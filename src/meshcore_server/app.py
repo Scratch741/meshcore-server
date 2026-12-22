@@ -91,10 +91,11 @@ class Application:
         ingest.attach(self.companion)
         actions = DeviceActions(repo, self.companion, bus, hops)
         self.companion.add_state_listener(actions.on_state)
-        queue = CommandQueue(repo, self.companion, self.cfg.companion, bus, hops, actions, paths)
         tracker = NodeTracker(repo, self.companion, actions, bus, self.cfg.tracking)
         from .analyzer import AnalyzerSync
         analyzer = AnalyzerSync(repo, self.cfg.analyzer, bus, hops)
+        check = analyzer.reply_seen if self.cfg.analyzer.enabled and self.cfg.analyzer.delivery_check else None
+        queue = CommandQueue(repo, self.companion, self.cfg.companion, bus, hops, actions, paths, check)
 
         if not await repo.list_tokens():
             logger.warning(

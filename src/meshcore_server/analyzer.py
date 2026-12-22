@@ -5,6 +5,9 @@ ukazoval jen jako otisk. Server si proto jednou za pár hodin stáhne seznam
 uzlů z analyzeru a ty, které nezná, uloží mezi kontakty mimo companion se
 značkou source = "analyzer". Vlastní advert nebo companion je vždy přepíše.
 Ven odchází jen GET na veřejný seznam uzlů, nic o vlastní síti.
+
+U soukromé zprávy bez potvrzení se navíc podívá, jestli observeři nezachytili odpověď příjemce (reply_seen).
+Dotaz obsahuje jen časové okno, ne komu nebo co se posílalo. Bez internetu doručování funguje stejně, jen bez této nápovědy.
 """
 
 from __future__ import annotations
@@ -85,6 +88,31 @@ def _tls() -> ssl.SSLContext:
     return ctx
 
 
+REPLY_WINDOW = 15.0  # s po pokusu, ve kterých příjemce odpovídá
+
+
+def reply_in(packets: list, own: str, peer: str, times: list[float]) -> bool:
+    """Je mezi pakety odpověď příjemce (PATH, kterou se potvrzuje flood) těsně po některém z pokusů?
+
+    Z klíčů je v hlavičce vidět jen první bajt, shoda proto není důkaz, ale náhodná je vzácná.
+    """
+    for p in packets:
+        if not isinstance(p, dict) or p.get("payload_type") != 8:
+            continue
+        try:
+            d = json.loads(p.get("decoded_json") or "{}")
+        except (TypeError, ValueError):
+            continue
+        seen = _when(p.get("first_seen"))
+        if seen is None or not isinstance(d, dict):
+            continue
+        if str(d.get("srcHash") or "").lower() != peer[:2] or str(d.get("destHash") or "").lower() != own[:2]:
+            continue
+        if any(0 <= seen.timestamp() - t <= REPLY_WINDOW for t in times):
+            return True
+    return False
+
+
 class AnalyzerSync:
     def __init__(self, repo: Repository, cfg: AnalyzerConfig, bus: EventBus, hops: HopResolver) -> None:
         self.repo, self.cfg, self.bus, self.hops = repo, cfg, bus, hops
@@ -105,6 +133,20 @@ class AnalyzerSync:
             if not data.get("has_more") or len(nodes) < PAGE:
                 break
         return items
+
+    async def reply_seen(self, own: str, peer: str, times: list[float]) -> bool:
+        def iso(t: float) -> str:
+            return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        def fetch() -> list:
+            url = (f"{self.cfg.url.rstrip('/')}/api/packets?limit={PAGE}&type=8"
+                   f"&since={iso(min(times) - 1)}&until={iso(max(times) + REPLY_WINDOW + 1)}")
+            req = urllib.request.Request(url, headers={"User-Agent": "meshcore-server", "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=20, context=self._ctx) as r:
+                data = json.loads(r.read().decode("utf-8"))
+            return (data.get("packets") if isinstance(data, dict) else None) or []
+
+        return reply_in(await asyncio.to_thread(fetch), own.lower(), peer.lower(), times)
 
     async def sync(self) -> tuple[int, int, int]:
         items = await asyncio.to_thread(self._fetch)

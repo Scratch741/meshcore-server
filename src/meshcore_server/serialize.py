@@ -68,6 +68,8 @@ def message(row: dict, hops: Optional[list[dict]] = None) -> dict:
     if row["direction"] == "out":
         # Opakování repeatery sledujeme jen u odeslaných zpráv.
         data["heard_repeats"] = row.get("heard_repeats") or 0
+        data["delivery"] = row.get("delivery") if row["status"] == "sent" else None
+        data["next_try_at"] = row.get("next_try_at") if row["status"] == "sent" else None
     return to_jsonable(data)
 
 

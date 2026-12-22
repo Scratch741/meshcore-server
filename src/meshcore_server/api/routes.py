@@ -227,9 +227,27 @@ async def send_message(
             contact_key=contact["public_key"],
             contact_prefix=contact["public_key"][:12],
         )
+        if not is_room and ctx.cfg.companion.dm_persist_hours:
+            msg["expires_at"] = now + timedelta(hours=ctx.cfg.companion.dm_persist_hours)
 
     data, cmd_id = await ctx.queue.enqueue_message(msg, principal.token_id)
     return {"message": data, "command_id": cmd_id}
+
+
+class DeliveryRequest(BaseModel):
+    action: Literal["now", "stop"] = Field(description="now = zkusit doručit hned, stop = další pokusy zastavit")
+
+
+@router.post("/messages/{msg_id}/delivery", status_code=status.HTTP_202_ACCEPTED)
+async def message_delivery(
+    msg_id: int, body: DeliveryRequest, ctx: ServerContext = Depends(get_ctx), _: Principal = Depends(require("write")),
+):
+    """Doručování nepotvrzené soukromé zprávy. Pokusy nesou původní čas zprávy, příjemci se tedy nezdvojí."""
+    if await ctx.repo.get_message(msg_id) is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "zpráva neexistuje")
+    if not await (ctx.queue.deliver_now(msg_id) if body.action == "now" else ctx.queue.give_up(msg_id)):
+        raise HTTPException(status.HTTP_409_CONFLICT, "tuhle zprávu už není potřeba nebo nejde doručovat")
+    return await serialize.message_with_hops(await ctx.repo.get_message(msg_id), ctx.hops)
 
 
 class SentCopy(BaseModel):

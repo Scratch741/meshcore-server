@@ -26,7 +26,9 @@ companion:
   decrypt_channel_logs: true  # u kanálových zpráv doplnit trasu, SNR a RSSI
   allow_device_change: false  # true = povolit jiný companion, než je uložený v DB
   auto_add_contacts_on_send: true  # DM kontaktu, který není v companionu, ho tam nejdřív přidá
-  dm_max_attempts: 3          # pokusy o doručení DM; poslední jde floodem
+  dm_max_attempts: 10         # nejvýš rychlých pokusů o doručení DM (víc než 8 jen u room serveru)
+  dm_persist_hours: 24        # jak dlouho nepotvrzenou DM doručovat, i když se příjemce ozve později (0 = vzdát ji po dm_max_attempts)
+  channel_repeat: true        # zprávu do kanálu, kterou nezopakoval žádný repeater, poslat jednou znovu
   dm_smart_paths: true        # pamatovat si víc tras ke kontaktu a při pokusech je střídat
   message_expiry_minutes: 10  # zpráva, která do této doby neodejde, skončí jako failed
   max_text_bytes: 160         # limit firmwaru v bajtech UTF-8 (emoji = 4 B); u kanálu včetně „jméno: “

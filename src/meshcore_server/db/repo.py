@@ -413,7 +413,7 @@ class Repository:
         """Příkazy rozpracované při pádu/restartu vrátí do fronty."""
         async with self.engine.begin() as conn:
             result = await conn.execute(
-                update(s.commands).where(s.commands.c.status == "running").values(status="pending", started_at=None)
+                update(s.commands).where(s.commands.c.status.in_(("running", "held"))).values(status="pending", started_at=None)
             )
             return result.rowcount or 0
 
@@ -428,6 +428,19 @@ class Repository:
                 select(m).where(m.c.expected_ack == code, m.c.direction == "out").order_by(m.c.id.desc()).limit(1)
             )).mappings().first()
             return dict(row) if row else None
+
+    async def has_pending_send(self, msg_id: int) -> bool:
+        c = s.commands
+        async with self.engine.connect() as conn:
+            rows = await conn.execute(select(c.c.payload).where(c.c.type == "send_msg", c.c.status == "pending"))
+            return any((r[0] or {}).get("message_id") == msg_id for r in rows)
+
+    async def undelivered_messages(self) -> list[dict]:
+        """Odeslané soukromé zprávy, které příjemce zatím nepotvrdil."""
+        m = s.messages
+        async with self.engine.connect() as conn:
+            return [dict(r) for r in (await conn.execute(select(m).where(
+                m.c.direction == "out", m.c.kind.in_(("dm", "room")), m.c.status == "sent").order_by(m.c.id))).mappings()]
 
     async def expire_pending_messages(self, now: datetime) -> list[int]:
         """Odchozí zprávy, které nestihly odejít do expires_at, označí jako failed."""
@@ -577,7 +590,7 @@ class Repository:
     async def count_pending_commands(self) -> int:
         async with self.engine.connect() as conn:
             return (await conn.execute(
-                select(func.count()).select_from(s.commands).where(s.commands.c.status.in_(["pending", "running"]))
+                select(func.count()).select_from(s.commands).where(s.commands.c.status.in_(["pending", "running", "held"]))
             )).scalar_one()
 
 
