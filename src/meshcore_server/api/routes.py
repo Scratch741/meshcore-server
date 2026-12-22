@@ -17,6 +17,7 @@ from .. import __version__, serialize
 from ..auth import TICKET_TTL, Principal
 from ..companion.ingest import public_battery
 from ..companion.scope import normalize_region
+from ..companion.visitors import Visitors
 from ..db.types import utcnow
 from .context import ServerContext
 from .deps import get_ctx, require
@@ -982,6 +983,15 @@ async def node_neighbours(key: str, ctx: ServerContext = Depends(get_ctx), princ
     """Sousedé, které uzel slyší přímo (s SNR a stářím), se jmény z kontaktů."""
     row = await _contact_or_404(ctx, key)
     return await _action(ctx.actions.node_neighbours(row["public_key"], principal.token_id))
+
+
+@router.get("/contacts/{key}/people")
+async def room_people(key: str, ctx: ServerContext = Depends(get_ctx), _: Principal = Depends(require("read"))):
+    """Kdo chodí do místnosti: zachycená přihlášení a autoři příspěvků. Jen z databáze, nic se nevysílá."""
+    row = await _contact_or_404(ctx, key)
+    if row["type"] != 3:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "přehled lidí je jen u room serveru")
+    return serialize.to_jsonable(await Visitors(ctx.repo).people(row))
 
 
 @router.post("/contacts/{key}/acl")

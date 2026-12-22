@@ -19,6 +19,7 @@ from meshcore import EventType
 from .. import serialize
 from ..db.repo import Repository
 from ..db.types import utcnow
+from .visitors import Visitors
 
 if TYPE_CHECKING:
     from ..events import EventBus
@@ -113,6 +114,7 @@ class Ingest:
         # Otisk paketu nedávné soukromé zprávy → (čas, klíč odesílatele): další kopie přijdou jinými trasami.
         self._dm_senders: dict[bytes, tuple[float, str]] = {}
         self._clocks: dict[str, tuple[float, int]] = {}  # klíč → (kdy uloženo, odchylka)
+        self.visitors = Visitors(repo)
         self.manager: Optional["CompanionManager"] = None
         self._refresh_task: Optional[asyncio.Task] = None
         self._contacts_lastmod = 0
@@ -269,6 +271,7 @@ class Ingest:
             self._remember_dm_log(p)
             await self._learn_path(p)
             await self._clock(p)
+            await self.visitors.on_packet(p, (self._approved_key or "").lower())
         elif t == EventType.CONTACT_MSG_RECV:
             if p.get("txt_type") == 1:
                 return  # odpověď na CLI příkaz – nepatří do zpráv, vrací ji API /cli

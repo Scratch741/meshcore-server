@@ -167,6 +167,7 @@ Token se posílá v hlavičce `Authorization: Bearer <token>`. Interaktivní dok
 | POST | `/api/v1/contacts/{key}/trace` | Trace tam a zpět: SNR na skocích, odezva; bez cesty ji nejdřív zjistí (`write`) |
 | POST | `/api/v1/contacts/import-card` | Import vizitky kontaktu `{"card": "meshcore://…"}` (`write`) |
 | POST | `/api/v1/contacts/{key}/neighbours` | Sousedé uzlu (`write`) |
+| GET | `/api/v1/contacts/{key}/people` | Kdo chodí do room serveru: zachycená přihlášení (90 dní) a autoři příspěvků; `certainty` = `sure` / `likely` / `maybe`. Nic se nevysílá |
 | POST | `/api/v1/contacts/{key}/acl` | Oprávnění (ACL) uzlu (`admin`) |
 | POST | `/api/v1/contacts/{key}/cli` | CLI příkaz na uzlu, vrátí jeho odpověď (`admin`) |
 | GET / PATCH | `/api/v1/settings/contacts` | Ruční přidávání kontaktů, obsazenost companionu (`admin` pro změnu) |
@@ -202,7 +203,7 @@ Odpověď `202` vrátí uloženou zprávu (`status: pending`) a `command_id`. Zp
 
 **Doručování DM** nepotřebuje internet, řídí se jen tím, co slyší companion:
 
-1. *Rychlé pokusy*: dokud síť zprávu čtyřikrát nerozšíří, nejvýš 8 (`companion.dm_max_attempts`). Po trase jde jen první pokus, a to když se trasa osvědčila, je krátká nebo právě naučená (`companion.dm_smart_paths`); další jdou floodem. Když companion zaslechne, že DM někdo zopakoval (`heard_repeats`), server čeká na potvrzení až 20 s, jinak zkusí další pokus už po 8 s a do čtyř se ten bez ozvěny nepočítá. Jednomu kontaktu jde vždy jen jedna zpráva naráz.
+1. *Rychlé pokusy*: dokud síť zprávu čtyřikrát nerozšíří, nejvýš 8 (`companion.dm_max_attempts`). První pokus jde po trase, která se osvědčila, je krátká nebo právě naučená, druhý floodem. Od třetího se střídají další zapamatované trasy ke kontaktu (naučené i obrácené příchozí, nejvýš 8, `companion.dm_smart_paths`) a flood; pokus po trase stojí jen pár vysílání a do čtyř se nepočítá. Trasu, která uspěla, server příště použije první, po třech neúspěších po sobě ji na den odloží. `reset-path` zapomene i zapamatované trasy. Když companion zaslechne, že DM někdo zopakoval (`heard_repeats`), server čeká na potvrzení až 20 s, jinak zkusí další pokus už po 8 s a do čtyř se ten bez ozvěny nepočítá. Jednomu kontaktu jde vždy jen jedna zpráva naráz.
 2. *Odložené doručování*: zpráva zůstane `sent` s `delivery: "waiting"`. Server ji zkouší šestkrát s odstupem od 1 minuty do 2 hodin (čas dalšího pokusu je v `next_try_at`) a navíc pokaždé, když se příjemce ozve advertem, zprávou nebo v kanálu.
 3. `delivery: "probable"`: potvrzení nedorazilo, ale observeři veřejného analyzeru zachytili odpověď příjemce. Vyžaduje internet a `analyzer.delivery_check`; je to jen nápověda navíc.
 

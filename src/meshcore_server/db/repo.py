@@ -747,6 +747,57 @@ class Repository:
 
     # ------------------------------------------------------- sledované uzly
 
+    async def room_with_hash(self, room_hash: str) -> bool:
+        c = s.contacts
+        async with self.engine.connect() as conn:
+            return (await conn.execute(select(c.c.public_key).where(
+                c.c.type == 3, c.c.public_key.like(room_hash + "%")).limit(1))).first() is not None
+
+    async def save_visit(self, room_hash: str, key: str, now: datetime, new: bool) -> None:
+        v = s.room_visits
+        async with self.engine.begin() as conn:
+            if not await _insert_ignore(conn, v, {"room_hash": room_hash, "contact_key": key, "first_at": now, "last_at": now, "count": 1}):
+                await conn.execute(update(v).where(v.c.room_hash == room_hash, v.c.contact_key == key).values(
+                    last_at=now, count=v.c.count + (1 if new else 0)))
+
+    async def save_visit_via(self, room_hash: str, key: str, via: str, now: datetime, keep: int) -> None:
+        """Přidá první repeater; u místnosti samotné (vlastní klíč) založí řádek s jejím okolím."""
+        v = s.room_visits
+        where = (v.c.room_hash == room_hash) & (v.c.contact_key == key)
+        async with self.engine.begin() as conn:
+            await _insert_ignore(conn, v, {"room_hash": room_hash, "contact_key": key, "first_at": now, "last_at": now, "count": 0})
+            old = [x for x in ((await conn.execute(select(v.c.via).where(where))).scalar() or "").split(",") if x and x != via]
+            await conn.execute(update(v).where(where).values(via=",".join((old + [via])[-keep:]), last_at=now))
+
+    async def visits(self, room_hash: str, since: datetime) -> tuple[list[dict], Optional[datetime]]:
+        """Přihlášení k bajtu místnosti a kdy začal sběr (první záznam k jakékoli místnosti)."""
+        v = s.room_visits
+        async with self.engine.connect() as conn:
+            rows = [dict(r) for r in (await conn.execute(select(v).where(
+                v.c.room_hash == room_hash, v.c.last_at >= since))).mappings()]
+            return rows, (await conn.execute(select(func.min(v.c.first_at)))).scalar()
+
+    async def prune_visits(self, before: datetime) -> int:
+        v = s.room_visits
+        async with self.engine.begin() as conn:
+            return (await conn.execute(delete(v).where(v.c.last_at < before))).rowcount or 0
+
+    async def login_rivals(self, key: str, types: Iterable[int]) -> list[str]:
+        """Jména dalších uzlů se stejným prvním bajtem klíče, ke kterým se dá přihlásit."""
+        c = s.contacts
+        async with self.engine.connect() as conn:
+            return [r[0] or r[1][:8] for r in await conn.execute(select(c.c.name, c.c.public_key).where(
+                c.c.public_key.like(key[:2] + "%"), c.c.public_key != key, c.c.type.in_(list(types))).order_by(c.c.name))]
+
+    async def room_authors(self, prefix: str) -> list[dict]:
+        m = s.messages
+        async with self.engine.connect() as conn:
+            return [dict(r) for r in (await conn.execute(select(
+                m.c.author_prefix, func.max(m.c.sender_name).label("name"), func.count().label("posts"),
+                func.max(m.c.sender_ts).label("sender_ts"), func.max(m.c.received_at).label("received_at"),
+            ).where(m.c.kind == "room", m.c.direction == "in", m.c.contact_prefix == prefix, m.c.author_prefix.is_not(None))
+                .group_by(m.c.author_prefix))).mappings()]
+
     async def list_tracked(self) -> list[dict]:
         t, c = s.tracked_nodes, s.contacts
         stmt = (select(t, c.c.name, c.c.type).select_from(t.outerjoin(c, c.c.public_key == t.c.contact_key))

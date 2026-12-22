@@ -28,6 +28,7 @@ SHORT_HOPS = 1                        # do tolika repeaterů je trasa spolehliv�
 GOOD_RATE = 0.4                       # úspěšnost, od které má smysl začít delší trasou
 FRESH_LEARNED = timedelta(minutes=30)  # právě naučená, ještě nevyzkoušená trasa
 FRESH_ANY = timedelta(hours=6)        # trasa, kterou má smysl zkusit po neúspěšném floodu
+FRESH_TRUSTED = timedelta(days=7)     # totéž pro naučenou nebo potvrzenou trasu v dalších pokusech
 
 
 def reverse(path: str, size: int) -> str:
@@ -69,17 +70,20 @@ def choose(rows: Iterable[dict], attempt: int, attempts: int, tried: set[int], n
       1. pokus – trasa, která se osvědčila, krátká (nejvýš jeden repeater), nebo právě naučená
       2. pokus – flood; jen krátká trasa, která už fungovala, dostane ještě jednu příležitost
       3. pokus – čerstvá nezkoušená trasa, i obrácená příchozí; bez ní flood
-      další a poslední pokus (je-li jich víc) – vždy flood
+      další – střídavě flood (liché) a další, v tomto kole ještě nezkoušená trasa (sudé). Pokus po trase stojí jen
+              pár vysílání, flood desítky.
+      poslední rychlý pokus (je-li jich víc) – vždy flood
     """
-    if attempts > 1 and attempt >= attempts - 1:
+    if attempts > 1 and attempt == attempts - 1:
         return None
     ranked = sorted((r for r in rows if usable(r, now)), key=lambda r: score(r, now), reverse=True)
     if attempt == 0:
         good = [r for r in ranked if trusted(r) and promising(r, now)]
     elif attempt == 1:
         good = [r for r in ranked if r["hops"] <= SHORT_HOPS and r["acked"] > 0]
-    elif attempt == 2:
-        good = [r for r in ranked if r["id"] not in tried and now - r["last_seen_at"] < FRESH_ANY]
+    elif attempt % 2 == 0:
+        good = [r for r in ranked if r["id"] not in tried and now - r["last_seen_at"] < (
+            FRESH_TRUSTED if attempt > 2 and trusted(r) else FRESH_ANY)]
     else:
         good = []
     return good[0] if good else None

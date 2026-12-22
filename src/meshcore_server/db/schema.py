@@ -207,6 +207,18 @@ contact_paths = Table(
     **MYSQL_OPTS,
 )
 
+# Zachycená přihlášení k místnostem. Paket nese jen první bajt klíče místnosti, viz companion/visitors.py.
+room_visits = Table(
+    "room_visits", metadata,
+    Column("room_hash", String(2), primary_key=True),
+    Column("contact_key", String(64), primary_key=True),
+    Column("first_at", UTCDateTime, nullable=False),
+    Column("last_at", UTCDateTime, nullable=False),
+    Column("count", Integer, nullable=False),
+    Column("via", String(64)),                          # první repeatery, přes které šla odpověď (čárkou, - = přímo)
+    **MYSQL_OPTS,
+)
+
 # Přihlášení k room serverům a repeaterům.
 remote_logins = Table(
     "remote_logins", metadata,

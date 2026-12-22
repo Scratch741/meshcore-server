@@ -16,6 +16,7 @@ from .companion.event_log import EventLogger
 from .companion.ingest import Ingest
 from .companion.actions import DeviceActions
 from .companion.paths import PathBook
+from .companion.visitors import KEEP as VISITS_KEEP
 from .companion.queue import CommandQueue
 from .companion.tracker import NodeTracker
 from .config import Config
@@ -144,6 +145,7 @@ class Application:
                 samples = await repo.prune_node_samples(utcnow() - timedelta(days=self.cfg.tracking.history_days))
                 if samples:
                     logger.info("Úklid: smazáno %d starých hodnot sledovaných uzlů", samples)
+                await repo.prune_visits(utcnow() - VISITS_KEEP)
                 purged = await repo.purge(utcnow(), r.messages_days, r.adverts_days, r.commands_days)
                 if any(purged.values()):
                     logger.info("Pročištění: %s", ", ".join(f"{k} {v}" for k, v in purged.items() if v))

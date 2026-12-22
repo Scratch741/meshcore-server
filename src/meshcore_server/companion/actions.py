@@ -205,6 +205,7 @@ class DeviceActions:
 
             await self.manager.call(do)
             await self.repo.update_contact_fields(key, out_path=None, out_path_len=-1)
+            await self.repo.delete_paths([r["id"] for r in await self.repo.list_paths(key)])  # i zapamatované
             await self._publish_contact(key)
             return serialize.contact(await self.repo.get_contact(key))
 
